@@ -1,4 +1,5 @@
 import csv
+import logging
 import math
 import os
 import subprocess
@@ -12,6 +13,29 @@ from confindr_src import methods as M
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RC = str.maketrans('ACGTN', 'TGCAN')
+
+
+def test_run_cmd_logs_heartbeat_while_process_runs(monkeypatch, caplog):
+    class SlowProcess:
+        returncode = 0
+
+        def __init__(self):
+            self.calls = 0
+
+        def communicate(self, timeout=None):
+            assert timeout == 60
+            self.calls += 1
+            if self.calls == 1:
+                raise subprocess.TimeoutExpired('slow-tool', timeout)
+            return b'output\n', b''
+
+    process = SlowProcess()
+    monkeypatch.setattr(M.subprocess, 'Popen', lambda *args, **kwargs: process)
+    caplog.set_level(logging.INFO)
+
+    assert M.run_cmd('slow-tool --flag') == ('output\n', '')
+    assert process.calls == 2
+    assert 'External command slow-tool is still running after 60 seconds.' in caplog.text
 
 
 def old_reference_dependent_calls(sites):
@@ -71,7 +95,7 @@ def test_reference_category_is_counted(ref):
     assert total == 6
 
 
-def make_inputs(tmp_path):
+def make_inputs(tmp_path, clustered_mismatches=False):
     # Acyclic-looking deterministic sequence; vary positions to avoid repeats.
     pattern = 'ACGGTTGACATGCTAGCATTCGGAATCGATCGTAGCTAGGCTAACGTTGCA'
     reference = (pattern * 2)[:90]
@@ -90,11 +114,18 @@ def make_inputs(tmp_path):
         for i in range(20):
             seq = list(reference)
             seq[fixed_pos] = fixed_alt
+            if clustered_mismatches:
+                seq[fixed_pos + 2] = next(
+                    b for b in 'ACGT' if b != reference[fixed_pos + 2]
+                )
             if i < 4:
                 seq[mixed_pos] = mixed_alt
             oriented = ''.join(seq)
             reverse = i >= 10
             quals = [38] * len(oriented)
+            if clustered_mismatches:
+                quals[fixed_pos] = 20
+                quals[fixed_pos + 2] = 20
             a = pysam.AlignedSegment()
             a.query_name = 'read%d' % i
             a.query_sequence = oriented
@@ -151,6 +182,31 @@ def test_reverse_strand_uses_quality_of_aligned_base(tmp_path):
     assert M._base_quality([5, 10, 30], 2) == 30
 
 
+def test_consensus_reference_uses_separate_mapping_cache(tmp_path):
+    default_paths = M._reference_cache_paths(
+        str(tmp_path),
+        'sample',
+        consensus_ref=False,
+    )
+    consensus_paths = M._reference_cache_paths(
+        str(tmp_path),
+        'sample',
+        consensus_ref=True,
+    )
+
+    assert default_paths == (
+        str(tmp_path / 'sample_alleles.fasta'),
+        str(tmp_path / 'sample_contamination.bam'),
+        str(tmp_path / 'sample_contamination_sorted.bam'),
+    )
+    assert consensus_paths == (
+        str(tmp_path / 'sample_consensus_alleles.fasta'),
+        str(tmp_path / 'sample_consensus_contamination.bam'),
+        str(tmp_path / 'sample_consensus_contamination_sorted.bam'),
+    )
+    assert set(default_paths).isdisjoint(consensus_paths)
+
+
 def test_low_quality_reverse_mismatch_is_filtered(tmp_path):
     fasta, bam, alleles, records, fixed, mixed = make_inputs(tmp_path)
     # Make all reverse reads carry low quality at their sequencing-order position
@@ -181,6 +237,51 @@ def test_adaptive_cutoff_is_bounded_and_uses_mean_error():
     mixed = [20] * 2000 + [40] * 2000
     p = sum(10 ** (-q / 10.0) for q in mixed) / len(mixed)
     assert M.determine_cutoff(mixed, 'A' * 100, 2, 1.0) == M._bounded_base_cutoff(p, 40, 100, 2, 1.0)
+
+
+def test_fast_pileup_cutoff_excludes_clustered_mismatches(monkeypatch, tmp_path):
+    fasta, bam, alleles, records, _, _ = make_inputs(
+        tmp_path,
+        clustered_mismatches=True,
+    )
+    cutoff_inputs = []
+    original = M._bounded_base_cutoff
+
+    def record_cutoff_inputs(mean_error_prob, depth, ref_len, base_cutoff,
+                             error_cutoff=1.0, cap=20):
+        cutoff_inputs.append((mean_error_prob, depth, ref_len))
+        return original(
+            mean_error_prob,
+            depth,
+            ref_len,
+            base_cutoff,
+            error_cutoff=error_cutoff,
+            cap=cap,
+        )
+
+    monkeypatch.setattr(M, '_bounded_base_cutoff', record_cutoff_inputs)
+    M.read_contig(
+        'gene_1',
+        bam,
+        fasta,
+        alleles,
+        records,
+        quality_cutoff=20,
+        base_cutoff=2,
+        base_fraction_cutoff=0.05,
+    )
+    M.read_contig_fast(
+        'gene_1',
+        bam,
+        fasta,
+        alleles,
+        quality_cutoff=20,
+        base_cutoff=2,
+        base_fraction_cutoff=0.05,
+    )
+
+    assert len(cutoff_inputs) == 2
+    assert cutoff_inputs[0] == pytest.approx(cutoff_inputs[1])
 
 
 def test_congruent_reporting_and_count_only_filter():
@@ -310,3 +411,63 @@ def test_report_has_informational_median_columns(tmp_path):
     assert rows[0]['ContamStatus'] == rows[1]['ContamStatus'] == 'True'
     assert rows[2]['ContamStatus'] == 'True'
     assert rows[0]['BasesExamined'] == '20931'
+
+
+def test_get_version_uses_metadata_without_pkg_resources(monkeypatch):
+    monkeypatch.setattr(M, 'distribution_version', lambda name: '0.9.0')
+    assert M.get_version() == 'ConFindr 0.9.0'
+
+
+def test_get_version_handles_missing_distribution(monkeypatch):
+    def missing_distribution(name):
+        raise M.PackageNotFoundError(name)
+
+    monkeypatch.setattr(M, 'distribution_version', missing_distribution)
+    assert M.get_version() == 'ConFindr (Unknown version)'
+
+
+def test_write_output_migrates_legacy_report_and_keeps_existing_rows(tmp_path):
+    p = tmp_path / 'confindr_report.csv'
+    legacy_header = [
+        'Sample', 'Genus', 'NumContamSNVs', 'ContamStatus',
+        'BasesExamined', 'DatabaseDownloadDate',
+    ]
+    current_header = [
+        'Sample', 'Genus', 'NumContamSNVs', 'ContamStatus',
+        'MedianContamPercent', 'ContamPercentSD', 'BasesExamined',
+        'DatabaseDownloadDate',
+    ]
+    with p.open('w', newline='') as f:
+        writer = csv.writer(f)
+        writer.writerow(legacy_header)
+        writer.writerow(['old_sample', 'Salmonella', '4', 'True', '20931', '2026-01-01'])
+        writer.writerow([
+            'already_new', 'Listeria', '3', 'True', '12.50', '3.10',
+            '20000', 'ND',
+        ])
+
+    M.write_output(str(p), 'new_sample', 2, 'Escherichia', 20931, 'ND')
+
+    with p.open(newline='') as f:
+        rows = list(csv.reader(f))
+    assert rows[0] == current_header
+    assert rows[1] == [
+        'old_sample', 'Salmonella', '4', 'True', 'ND', 'ND', '20931',
+        '2026-01-01',
+    ]
+    assert rows[2] == [
+        'already_new', 'Listeria', '3', 'True', '12.50', '3.10', '20000',
+        'ND',
+    ]
+    assert len(rows[3]) == len(current_header)
+
+
+def test_write_output_rejects_unknown_report_schema_without_modifying_it(tmp_path):
+    p = tmp_path / 'confindr_report.csv'
+    original = 'Sample,UnexpectedColumn\nold_sample,value\n'
+    p.write_text(original, encoding='utf-8')
+
+    with pytest.raises(ValueError, match='Unsupported report header'):
+        M.write_output(str(p), 'new_sample', 2, 'Escherichia', 20931, 'ND')
+
+    assert p.read_text(encoding='utf-8') == original
