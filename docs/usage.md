@@ -152,7 +152,7 @@ In any future uses of ConFindr, databases will not need to be re-downloaded.
 
 The results file that ConFindr produces is in comma-separated value (CSV) format, which can be opened by any spreadsheet application (Excel, LibreOffice, etc.) or your favorite text editor.
 
-The file has the following headers: `Sample`, `Genus`, `NumContamSNVs`, `ContamStatus`, and `BasesExamined`. Of these, **ContamStatus is the most important**—it will be `True` if a sample
+The file has the following headers: `Sample`, `Genus`, `NumContamSNVs`, `ContamStatus`, `MedianContamPercent`, `ContamPercentSD`, `BasesExamined`, and `DatabaseDownloadDate`. Of these, **ContamStatus is the most important**—it will be `True` if a sample
 is contaminated, and `False` if a sample is not contaminated. Detailed descriptions of each header follow.
 
 - `Sample`: The name of the sample. ConFindr will take everything before the first underscore (\_) character to be the name of the sample, as done with samples coming from an Illumina MiSeq.
@@ -160,8 +160,11 @@ is contaminated, and `False` if a sample is not contaminated. Detailed descripti
 If multiple genera were found, they will all be listed here, separated by a `:`
 - `NumContamSNVs`: The number of times ConFindr found sites with more than one base present.
 - `ContamStatus`: The most important of all! Will read `True` if contamination is present in the sample, and `False` if contamination is not present. The result will be `True` if any of the following conditions are met:
-	- More than 1 contaminating SNV per 10000 base pairs examined was found.
+	- With rMLST, the number of contaminating SNVs is at least `ceil(BasesExamined / 10000)`, with a minimum cutoff of 1. For about 21,000 bases examined, the cutoff is 3.
+	- With `--cgmlst`, at least 10 contaminating SNVs were found in reads, or at least 1 in FASTA input.
 	- There is cross contamination between genera.
+- `MedianContamPercent`: Informational only. The median, across the cSNV sites in the sample's `samplename_contamination.csv`, of the percentage of reads at that site carrying the contaminating base (`SNVCoverage / TotalCoverage * 100`). It gives a rough estimate of the contamination level and is not used to decide `ContamStatus`. It is `ND` when no per-site report is available.
+- `ContamPercentSD`: Informational only. The sample standard deviation of those per-site percentages (0.00 if there is only one site), or `ND`.
 - `BasesExamined`: The number of bases ConFindr examined when making the contamination call. Will usally be around 20kb for rMLST databases,
  and will vary when other databases are used.
 - `DatabaseDownloadDate`: Date that rMLST databases were downloaded, if you have them. As these are curated and updated regularly,
@@ -244,3 +247,14 @@ instead of rMLST. Activate this flag to force use of rMLST genes for all genera.
 - `-cgmlst`, `--cgmlst`: Path to a cgMLST database to use for contamination detection instead of using the default rMLST database. Sequences in this file should have headers in format `>genename_allelenumber`. To speed up ConFindr runs, clustering the cgMLST database with CD-HIT before running ConFindr is recommended. This is highly experimental, and results should be interpreted with great care.
 - `--fasta`: If activated, ConFindr will look for FASTA files instead of FASTQ for unpaired reads.
 - `-m`, `--min_matching_hashes`: Minimum number of matching hashes in a MASH screen in order for a genus to be considered present in a sample. Default is 150.
+
+## Version 0.9.0 calling and optional performance settings
+
+A contamination SNV (cSNV) requires at least two distinct A/C/G/T bases at the same position. Each base must meet the base-count cutoff and, when enabled, the base-fraction cutoff. Reference-matching reads use the same filters. Fixed differences between a sample and the reference are not counted.
+
+The following performance options are disabled by default:
+
+- `--fast_pileup`: screen columns using C-level counting.
+- `--gene_workers N`: process genes using N worker processes with shared initialization.
+- `--consensus_ref`: use the sample's KMA consensus as the reference.
+- `--max_depth N`: subsample reads to cap mean per-gene coverage.
